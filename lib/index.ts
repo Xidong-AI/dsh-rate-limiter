@@ -31,8 +31,7 @@ export function apply(ctx: Context, config: unknown = {}): void {
   // 第三方插件不通过 settings.describe 白名单（上游 exposedNamespaces 只含
   // model-provider + 产品 namespace），必须由插件自建 typert RPC 端点（数据
   // 通道）+ 前端卡片（UI）。本任务只做 host 侧：桥提供实时合成配置 source，
-  // 网关（/api/rate-limiter/get + /set）读写它，运行时经 bridge.onChange 在
-  // 配置变更时重建限速器。
+  // 网关（/api/rate-limiter/get + /set）读写它，运行时按请求懒读它。
   //
   // Register the settings namespace + live source bridge. DSH rc.7+ web
   // "Settings → Plugins" does not route third-party plugins through the
@@ -41,7 +40,7 @@ export function apply(ctx: Context, config: unknown = {}): void {
   // typert RPC endpoints (data channel) + front-end card (UI). This task only
   // does the host side: the bridge exposes the live composed config source, the
   // gateway (/api/rate-limiter/get + /set) reads/writes it, and the runtime
-  // rebuilds the limiter via bridge.onChange on config changes.
+  // reads it lazily on every request.
   const bridge = installRateLimiterSettings(ctx, config);
 
   // host 侧 `rate-limiter` 配置网关——`/api/rate-limiter/get` + `/set` 端点。
@@ -105,40 +104,75 @@ export function apply(ctx: Context, config: unknown = {}): void {
     }
   });
 
-  // 限速器可重建：配置变更（settings user layer 提交）时经 bridge.onChange
-  // 重建。enabled=false 不注册 listener（零侵入）；未配置的供应商原样放行。
+  // 限速器按请求懒读配置：桶只在解析结果真的变化时重建。正确性因此不再依赖
+  // `settings/document-updated` / `loader/volatile-update` 能否送达本 fiber ——
+  // dsh 0.4 改了这些事件的 emit 上下文，旧的"激活时缓存一次 + 靠通知重建"写法
+  // 有激活时序脆性：激活时若补丁层的值还没提交，限速会一直静默失效。
   //
-  // The limiter is rebuildable: on config changes (settings user layer commits)
-  // it is rebuilt via bridge.onChange. enabled=false registers no listener (zero
-  // intrusion); unconfigured providers pass through untouched.
+  // The limiter resolves its configuration lazily per request and rebuilds the
+  // bucket only when the resolved value actually changed. Correctness no longer
+  // depends on `settings/document-updated` / `loader/volatile-update` reaching
+  // this fiber: dsh 0.4 moved those emits to another context, so the previous
+  // "cache once at activation, rebuild on notification" shape was activation-order
+  // sensitive — a value committed after activation left the limiter silently empty.
   let limiter: RateLimiter | null = null;
-  let disposeListener: (() => void) | null = null;
+  let signature = "";
 
-  function rebuild(): void {
-    disposeListener?.();
-    disposeListener = null;
-    const { enabled, providers } = resolveConfig(bridge.source());
-    if (!enabled) {
-      limiter = null;
-      return;
+  /**
+   * 懒读当前配置，仅在解析结果变化时重建桶。
+   *
+   * Resolve the live config, rebuilding the bucket only when the resolved value
+   * actually changed.
+   */
+  function current(): RateLimiter | null {
+    let resolved: { enabled: boolean; providers: Record<string, BucketOptions> };
+    try {
+      resolved = resolveConfig(bridge.source());
+    } catch {
+      // 配置此刻不可读：沿用上一个可用限速器，绝不让模型请求因此失败。
+      // The config is unreadable right now: keep the last usable limiter and
+      // never fail the model request over it.
+      return limiter;
     }
-    limiter = new RateLimiter(providers);
-    disposeListener = ctx.on(
+    if (!resolved.enabled) {
+      limiter = null;
+      signature = "";
+      return null;
+    }
+    const next = JSON.stringify(resolved.providers);
+    if (next !== signature) {
+      signature = next;
+      limiter = new RateLimiter(resolved.providers);
+    }
+    return limiter;
+  }
+
+  // 监听只注册一次；enabled=false 时 current() 返回 null，请求零开销直通，
+  // 未配置的供应商在 wait() 里原样放行。
+  // The listener registers once; with enabled=false current() returns null so a
+  // request costs nothing, and unconfigured providers pass through inside wait().
+  ctx.effect(
+    () => ctx.on(
       "agent/request",
       async ({ signal }, next): Promise<LlmCallConfig> => {
         const callConfig = await next();
-        await limiter?.wait(callConfig.provider, signal);
+        await current()?.wait(callConfig.provider, signal);
         return callConfig;
       },
-    );
-  }
+    ),
+    "rate-limiter: agent/request hook",
+  );
 
-  rebuild();
   // onChange 返回取消订阅函数，挂在 ctx.effect 上（fiber 销毁时自动退订）。
   // onChange returns a disposer, mounted on ctx.effect (auto-unsubscribed when
   // the fiber is disposed).
+  // 通知只是"提前刷新"：提交后立刻重建桶；通知缺席也不影响正确性，懒读兜住。
+  // The notification is only an early refresh; a missed one is harmless because
+  // every request reads the config lazily.
   ctx.effect(
-    () => bridge.onChange(rebuild),
-    "rate-limiter: rebuild limiter on settings change",
+    () => bridge.onChange(() => {
+      current();
+    }),
+    "rate-limiter: refresh limiter on settings change",
   );
 }
