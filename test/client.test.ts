@@ -219,7 +219,7 @@ describe("client bundle 的目录/视图数据通道", () => {
     expect(state.providers.map((option) => option.provider)).toEqual(["alpha"]);
   });
 
-  it("新版宿主：load 经 remote.llm / remote.settings 拉目录与视图", async () => {
+  it("新版宿主：load 经 remote:llm / remote:settings 拉目录与视图", async () => {
     const remote = {
       $on: () => () => undefined,
       llm: {
@@ -321,7 +321,7 @@ describe("client bundle 的 0.2 座位注册", () => {
   it("inject 声明 remote 及其命名空间", () => {
     const { exports } = applyWithSeats();
     expect(exports.inject).toEqual(
-      expect.arrayContaining(["remote", "remote.llm", "remote.settings"]),
+      expect.arrayContaining(["remote", "remote:llm", "remote:settings"]),
     );
   });
 
